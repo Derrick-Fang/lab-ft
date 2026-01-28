@@ -1,0 +1,203 @@
+import os
+import sys
+import paramiko
+import json
+from PySide6.QtCore import QThread, Signal
+from PySide6.QtWidgets import (
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout,
+    QLineEdit, QPushButton, QLabel, QFileDialog, QProgressBar, QMessageBox
+)
+
+# TODO default config
+
+class TransferWorker(QThread):
+    progress = Signal(int)
+    done = Signal(str)
+    error = Signal(str)
+
+    def __init__(self, mode, host, port, username, password, local_path, remote_path):
+        super().__init__()
+        self.mode = mode  # "upload" or "download"
+        self.host = host
+        self.port = int(port)
+        self.username = username
+        self.password = password
+        self.local_path = local_path
+        self.remote_path = remote_path
+
+    def run(self):
+        try:
+            ssh = paramiko.SSHClient()
+            ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            ssh.connect(self.host, port=self.port, username=self.username, password=self.password, timeout=10)
+
+            sftp = ssh.open_sftp()
+            if self.mode == "upload":
+                size = os.path.getsize(self.local_path)
+                def cb(x, y):
+                    # x: transferred, y: total (paramiko 有时给 y=0，这里用本地 size兜底)
+                    total = y if y else size
+                    pct = int(min(100, (x / total) * 100))
+                    self.progress.emit(pct)
+                sftp.put(self.local_path, self.remote_path, callback=cb)
+                self.progress.emit(100)
+                self.done.emit(f"Uploaded to {self.remote_path}")
+
+            else:  # download
+                # 先尝试拿远端文件大小（不是所有 server 都支持，但大多可以）
+                try:
+                    size = sftp.stat(self.remote_path).st_size
+                except Exception:
+                    size = None
+
+                def cb(x, y):
+                    total = y if y else (size if size else 1)
+                    pct = int(min(100, (x / total) * 100))
+                    self.progress.emit(pct)
+
+                sftp.get(self.remote_path, self.local_path, callback=cb)
+                self.progress.emit(100)
+                self.done.emit(f"Downloaded to {self.local_path}")
+
+            sftp.close()
+            ssh.close()
+
+        except Exception as e:
+            self.error.emit(str(e))
+
+class App(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Simple SCP-like Transfer (SFTP)")
+        self.resize(720, 220)
+
+        layout = QVBoxLayout()
+
+        self.host = QLineEdit()
+        self.host.setPlaceholderText("Host (e.g. 1.2.3.4)")
+        self.port = QLineEdit("22")
+        self.user = QLineEdit()
+        self.user.setPlaceholderText("Username")
+        self.pwd = QLineEdit()
+        self.pwd.setPlaceholderText("Password (or use key version later)")
+        self.pwd.setEchoMode(QLineEdit.Password)
+        self.load_defaults_from_json(os.path.join(os.path.dirname(__file__), "config.json"))
+
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("Host"))
+        row1.addWidget(self.host)
+        row1.addWidget(QLabel("Port"))
+        row1.addWidget(self.port)
+        layout.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("User"))
+        row2.addWidget(self.user)
+        row2.addWidget(QLabel("Pass"))
+        row2.addWidget(self.pwd)
+        layout.addLayout(row2)
+
+        self.local = QLineEdit()
+        self.local.setPlaceholderText("Local path")
+        btn_local = QPushButton("Choose Local…")
+        btn_local.clicked.connect(self.pick_local)
+
+        self.remote = QLineEdit()
+        self.remote.setPlaceholderText("Remote path (e.g. /home/xxx/file.bin)")
+
+        row3 = QHBoxLayout()
+        row3.addWidget(QLabel("Local"))
+        row3.addWidget(self.local)
+        row3.addWidget(btn_local)
+        layout.addLayout(row3)
+
+        row4 = QHBoxLayout()
+        row4.addWidget(QLabel("Remote"))
+        row4.addWidget(self.remote)
+        layout.addLayout(row4)
+
+        self.progress = QProgressBar()
+        layout.addWidget(self.progress)
+
+        btns = QHBoxLayout()
+        self.btn_up = QPushButton("Upload")
+        self.btn_down = QPushButton("Download")
+        self.btn_up.clicked.connect(lambda: self.start("upload"))
+        self.btn_down.clicked.connect(lambda: self.start("download"))
+        btns.addWidget(self.btn_up)
+        btns.addWidget(self.btn_down)
+        layout.addLayout(btns)
+
+        self.setLayout(layout)
+        self.worker = None
+
+    def load_defaults_from_json(self, path):
+        if not os.path.isfile(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return False
+
+        if isinstance(data, dict) and isinstance(data.get("meta"), dict):
+            data = data["meta"]
+        if not isinstance(data, dict):
+            return False
+
+        host = data.get("host")
+        port = data.get("port")
+        user = data.get("username")
+
+        if host is not None:
+            self.host.setText(str(host))
+        if port is not None:
+            self.port.setText(str(port))
+        if user is not None:
+            self.user.setText(str(user))
+        return True
+
+    def pick_local(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select file")
+        if path:
+            self.local.setText(path)
+
+    def start(self, mode):
+        host = self.host.text().strip()
+        port = self.port.text().strip()
+        user = self.user.text().strip()
+        pwd = self.pwd.text()
+        local = self.local.text().strip()
+        remote = self.remote.text().strip()
+
+        if not all([host, port, user, local, remote]):
+            QMessageBox.warning(self, "Missing", "Please fill host/port/user/local/remote.")
+            return
+
+        # download 时 local 更合理是保存路径：这里如果用户选的是文件，则直接用；也可以改成 save dialog
+        self.progress.setValue(0)
+        self.btn_up.setEnabled(False)
+        self.btn_down.setEnabled(False)
+
+        self.worker = TransferWorker(mode, host, port, user, pwd, local, remote)
+        self.worker.progress.connect(self.progress.setValue)
+        self.worker.done.connect(self.on_done)
+        self.worker.error.connect(self.on_err)
+        self.worker.start()
+
+    def on_done(self, msg):
+        self.btn_up.setEnabled(True)
+        self.btn_down.setEnabled(True)
+        QMessageBox.information(self, "Done", msg)
+
+    def on_err(self, msg):
+        self.btn_up.setEnabled(True)
+        self.btn_down.setEnabled(True)
+        QMessageBox.critical(self, "Error", msg)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    w = App()
+    w.show()
+    sys.exit(app.exec())
