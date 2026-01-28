@@ -2,13 +2,12 @@ import os
 import sys
 import paramiko
 import json
+from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QLabel, QFileDialog, QProgressBar, QMessageBox
 )
-
-# TODO default config
 
 class TransferWorker(QThread):
     progress = Signal(int)
@@ -25,6 +24,55 @@ class TransferWorker(QThread):
         self.local_path = local_path
         self.remote_path = remote_path
 
+    # TODO: make the code clean and easy, it's ugly now
+    def _sftp_mkdirs(self, sftp, remote_path, created):
+        remote_path = remote_path.rstrip("/")
+        if not remote_path:
+            return
+        path = ""
+        for part in remote_path.split("/"):
+            if part == "":
+                continue
+            if path in ("", "/"):
+                path = f"/{part}" if remote_path.startswith("/") else part
+            else:
+                path = f"{path}/{part}"
+            if path in created:
+                continue
+            try:
+                sftp.stat(path)
+            except Exception:
+                sftp.mkdir(path)
+            created.add(path)
+    
+    def upload_file(self, sftp, local_path, remote_path):
+        size = os.path.getsize(local_path)
+        def cb(x, y):
+            total = y if y else size
+            pct = int(min(100, (x / total) * 100))
+            self.progress.emit(pct)
+        sftp.put(local_path, remote_path, callback=cb)
+        self.progress.emit(100)
+
+    def upload_folder(self, sftp, local_path, remote_path):
+        # TODO: different progress logic in upload_folder 
+        # optimize the recursive code 
+        local_path = os.path.abspath(local_path)
+        created = set()
+        self._sftp_mkdirs(sftp, remote_path, created)
+        base_remote = remote_path.rstrip("/")
+        for root, _dirs, files in os.walk(local_path):
+            rel = os.path.relpath(root, local_path)
+            rel = "" if rel == "." else rel.replace(os.sep, "/")
+            remote_dir = base_remote if not rel else f"{base_remote}/{rel}"
+            self._sftp_mkdirs(sftp, remote_dir, created)
+            for name in files:
+                local_file = os.path.join(root, name)
+                remote_file = f"{remote_dir}/{name}"
+                self.upload_file(sftp, local_file, remote_file)
+
+    # TODO: same logic for download part
+    
     def run(self):
         try:
             ssh = paramiko.SSHClient()
@@ -33,14 +81,14 @@ class TransferWorker(QThread):
 
             sftp = ssh.open_sftp()
             if self.mode == "upload":
-                size = os.path.getsize(self.local_path)
-                def cb(x, y):
-                    # x: transferred, y: total (paramiko 有时给 y=0，这里用本地 size兜底)
-                    total = y if y else size
-                    pct = int(min(100, (x / total) * 100))
-                    self.progress.emit(pct)
-                sftp.put(self.local_path, self.remote_path, callback=cb)
-                self.progress.emit(100)
+                p = Path(self.local_path) 
+                if not p.exists():
+                    raise FileNotFoundError("找不到路径文件或文件夹")
+                elif p.is_dir():
+                    self.upload_folder(sftp, self.local_path, self.remote_path)
+                else:
+                    self.upload_file(sftp, self.local_path, self.remote_path)
+
                 self.done.emit(f"Uploaded to {self.remote_path}")
 
             else:  # download
@@ -119,6 +167,8 @@ class App(QWidget):
         self.progress = QProgressBar()
         layout.addWidget(self.progress)
 
+        # TODO: add the file tree of server 
+        # could change path in 
         btns = QHBoxLayout()
         self.btn_up = QPushButton("Upload")
         self.btn_down = QPushButton("Download")
@@ -148,13 +198,17 @@ class App(QWidget):
         host = data.get("host")
         port = data.get("port")
         user = data.get("username")
-
+        password = data.get("password")
+        
         if host is not None:
             self.host.setText(str(host))
         if port is not None:
             self.port.setText(str(port))
         if user is not None:
             self.user.setText(str(user))
+        if password is not None:
+            self.pwd.setText(str(password))
+            
         return True
 
     def pick_local(self):
