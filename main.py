@@ -71,7 +71,36 @@ class TransferWorker(QThread):
                 remote_file = f"{remote_dir}/{name}"
                 self.upload_file(sftp, local_file, remote_file)
 
-    # TODO: same logic for download part
+    def download_file(self, sftp, remote_path, local_path):
+        try:
+            size = sftp.stat(remote_path).st_size
+        except Exception:
+            size = None
+
+        def cb(x, y):
+            total = y if y else (size if size else 1)
+            pct = int(min(100, (x / total) * 100))
+            self.progress.emit(pct)
+
+        os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
+        sftp.get(remote_path, local_path, callback=cb)
+        self.progress.emit(100)
+
+    def download_folder(self, sftp, remote_path, local_path):
+        import stat
+        remote_path = remote_path.rstrip("/")
+        local_path = os.path.abspath(local_path)
+        stack = [(remote_path, local_path)]
+        while stack:
+            rdir, ldir = stack.pop()
+            os.makedirs(ldir, exist_ok=True)
+            for entry in sftp.listdir_attr(rdir):
+                rpath = f"{rdir}/{entry.filename}"
+                lpath = os.path.join(ldir, entry.filename)
+                if stat.S_ISDIR(entry.st_mode):
+                    stack.append((rpath, lpath))
+                else:
+                    self.download_file(sftp, rpath, lpath)
     
     def run(self):
         try:
@@ -81,7 +110,7 @@ class TransferWorker(QThread):
 
             sftp = ssh.open_sftp()
             if self.mode == "upload":
-                p = Path(self.local_path) 
+                p = Path(self.local_path)     
                 if not p.exists():
                     raise FileNotFoundError("找不到路径文件或文件夹")
                 elif p.is_dir():
@@ -92,25 +121,24 @@ class TransferWorker(QThread):
                 self.done.emit(f"Uploaded to {self.remote_path}")
 
             else:  # download
-                # 先尝试拿远端文件大小（不是所有 server 都支持，但大多可以）
-                try:
-                    size = sftp.stat(self.remote_path).st_size
-                except Exception:
-                    size = None
-
-                def cb(x, y):
-                    total = y if y else (size if size else 1)
-                    pct = int(min(100, (x / total) * 100))
-                    self.progress.emit(pct)
-
-                sftp.get(self.remote_path, self.local_path, callback=cb)
-                self.progress.emit(100)
+                if os.path.exists(self.local_path):
+                    raise FileExistsError("本地路径已存在，请选择其他路径")
+                import stat
+                rstat = sftp.stat(self.remote_path)
+                if stat.S_ISDIR(rstat.st_mode):
+                    self.download_folder(sftp, self.remote_path, self.local_path)
+                else:
+                    local_path = self.local_path
+                    if os.path.isdir(local_path):
+                        local_path = os.path.join(local_path, os.path.basename(self.remote_path))
+                    self.download_file(sftp, self.remote_path, local_path)
                 self.done.emit(f"Downloaded to {self.local_path}")
 
             sftp.close()
             ssh.close()
 
         except Exception as e:
+            # 
             self.error.emit(str(e))
 
 class App(QWidget):
